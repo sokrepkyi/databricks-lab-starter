@@ -1,0 +1,13 @@
+# ============================================================================
+# Example values - copy to terraform.tfvars and fill in your subscription ID
+# ============================================================================
+# cp terraform.tfvars.example terraform.tfvars
+# Then edit terraform.tfvars with your actual values
+# ============================================================================
+
+subscription_id = "REPLACE-WITH-YOUR-SUBSCRIPTION-ID"
+workload        = "lakehouse"
+environment     = "sbx"
+location        = "eastus"
+region_code     = "eus"
+databricks_sku  = "premium"
