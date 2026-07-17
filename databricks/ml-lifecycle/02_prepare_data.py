@@ -1,4 +1,9 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# base_environment = "databricks_ml_v5"
+# environment_version = "5"
+# ///
 # MAGIC %md
 # MAGIC # Handling Missing Values — Titanic (PySpark / Databricks)
 # MAGIC
@@ -23,7 +28,7 @@
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## The journey: raw CSV → model-ready data
+# MAGIC **Stages: raw CSV → model-ready data**
 # MAGIC
 # MAGIC We take the Kaggle Titanic dataset through the full data-preparation pipeline, one
 # MAGIC decision at a time. Each stage consumes the output of the stage before it.
@@ -49,12 +54,9 @@
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Data Cleaning and Imputation
+# MAGIC ### 1. Load & Coerce / Fix Data Types
 # MAGIC
-# MAGIC We start by loading the raw dataset and walking through the full data preparation workflow:
-# MAGIC * fixing data types,
-# MAGIC * handling outliers,
-# MAGIC * addressing missing values.
+# MAGIC Even when Spark infers a schema, some columns may land in the wrong type. Correcting data types improves memory efficiency and ensures compatibility with Spark ML estimators.
 
 # COMMAND ----------
 
@@ -63,7 +65,7 @@ kaggle_titanic_file_path = "/Volumes/lakehouse_sbx/landing/ml_data/kaggle/titani
 
 titanic_df = spark.read.csv(
     kaggle_titanic_file_path, 
-    header=True, 
+    header=True,
     inferSchema=True
 )
 
@@ -71,14 +73,7 @@ display(titanic_df)
 
 # COMMAND ----------
 
-# MAGIC %md
-# MAGIC **Coerce / Fix Data Types**
-# MAGIC
-# MAGIC Even when Spark infers a schema, some columns may land in the wrong type. Correcting data types improves memory efficiency and ensures compatibility with Spark ML estimators.
-# MAGIC
-
-# COMMAND ----------
-
+# DBTITLE 1,Col Survived to Boolean
 from pyspark.sql.functions import col
 
 binary_columns = ["Survived"]
@@ -90,22 +85,20 @@ titanic_df.select(*binary_columns).printSchema()
 
 # COMMAND ----------
 
+# DBTITLE 1,Col PassengerId to Long
 titanic_df = titanic_df.selectExpr("* except(PassengerId)", "cast(PassengerId as long) PassengerId")
 titanic_df.select("PassengerId").printSchema()
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### 2. Review Data Distribution of Numeric Columns for outliers
+# MAGIC ### 2. Explore Data Distribution & Identify Outliers
 # MAGIC
 # MAGIC Outliers can distort model training and statistical summaries.
 # MAGIC
 
 # COMMAND ----------
 
-# ---------------------------------------------------------------------------
-# 1. DETECTION
-# ---------------------------------------------------------------------------
 def iqr_bounds(series, k=1.5):
     """
     Return the lower/upper fences for the classic 1.5*IQR rule.
@@ -138,6 +131,10 @@ def detect_report(frame, cols):
             f"IQR flags {len(iqr_out):3d} ({len(iqr_out)/len(s)*100:4.1f}%) "
             f"bounds=[{lo:7.2f},{hi:7.2f}] | z>3 flags {len(z_out):3d}"
         )
+
+# COMMAND ----------
+
+titanic_df.printSchema()
 
 # COMMAND ----------
 
@@ -240,7 +237,7 @@ print(f"\nPassengers with Fare == 0: {(pdf['Fare'] == 0).sum()}")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### 3. Handling Missing Values
+# MAGIC ### 3. Analyze missing data
 # MAGIC
 # MAGIC Missing data is one of the most common challenges in real-world ML datasets. Our approach:
 # MAGIC 1. **Identify** which columns have missing values and how many. 
@@ -397,11 +394,6 @@ titanic_imputed_df = titanic_no_missing_df.na.fill(value=False, subset=bool_cols
 
 
 
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ![image_1784314823117.png](./image_1784314823117.png "image_1784314823117.png")
 
 # COMMAND ----------
 
