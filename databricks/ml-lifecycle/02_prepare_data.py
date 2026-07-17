@@ -23,6 +23,32 @@
 # COMMAND ----------
 
 # MAGIC %md
+# MAGIC ## The journey: raw CSV → model-ready data
+# MAGIC
+# MAGIC We take the Kaggle Titanic dataset through the full data-preparation pipeline, one
+# MAGIC decision at a time. Each stage consumes the output of the stage before it.
+# MAGIC
+# MAGIC | # | Stage | What happens | Status |
+# MAGIC |---|-------|--------------|:------:|
+# MAGIC | 1 | Coerce data types | Cast columns to the right types for the features and target | ✅ Done |
+# MAGIC | 2 | Explore distribution & outliers | Profile numeric columns; tell genuine errors from real extremes | ✅ Done |
+# MAGIC | 3 | Analyze missing data | Drop columns and rows past defined thresholds | ✅ Done |
+# MAGIC | 4 | Impute safe defaults | Fill deterministic values that can't leak (done before the split) | 🚧 Next |
+# MAGIC | 5 | Transform & engineer | `Fare`→log, `FamilySize` bins, drop ID/free-text columns | ⬜ Planned |
+# MAGIC | 6 | Train/test split | The pivot — nothing data-derived may be fit before this point | ⬜ Planned |
+# MAGIC | 7 | Encode categoricals | `StringIndexer` → `OneHotEncoder` (ordered index for ordinals) | ⬜ Planned |
+# MAGIC | 8 | Impute & scale on train only | Median `Imputer`, `StandardScaler`, `VectorAssembler` fit on train | ⬜ Planned |
+# MAGIC | 9 | Persist model-ready data | Write train/test + save the fitted pipeline for `03_train_and_track` | ⬜ Planned |
+# MAGIC
+# MAGIC > **The spine of this notebook is avoiding data leakage:** constant fills (stage 4)
+# MAGIC > are safe before the split, but anything computed *from* the data — median age,
+# MAGIC > scaler statistics — must be fit on the training set only, **after** stage 6.
+# MAGIC
+# MAGIC ---
+
+# COMMAND ----------
+
+# MAGIC %md
 # MAGIC ## Data Cleaning and Imputation
 # MAGIC
 # MAGIC We start by loading the raw dataset and walking through the full data preparation workflow:
@@ -115,8 +141,10 @@ def detect_report(frame, cols):
 
 # COMMAND ----------
 
+# Collect once to the driver and reuse across the outlier cells below.
+# toPandas() pulls the whole frame to the driver — fine for Titanic's ~900 rows,
+# but on a large table you'd sample or aggregate in Spark instead.
 NUM_COLS = ["Age", "SibSp", "Parch", "Fare"]
-
 pdf = titanic_df.toPandas()
 
 print("=== DETECTION ===")
@@ -133,9 +161,7 @@ detect_report(pdf, NUM_COLS)
 import matplotlib.pyplot as plt
 import seaborn as sns
 
-NUM_COLS = ["Age", "SibSp", "Parch", "Fare"]
-pdf = titanic_df.select(NUM_COLS).toPandas()
-
+# Reuse NUM_COLS and the single `pdf` collected in the detection cell above.
 fig, axes = plt.subplots(2, 2, figsize=(12, 8))
 axes = axes.flatten()
 
@@ -176,7 +202,7 @@ plt.show()
 # MAGIC
 # MAGIC
 # MAGIC ---
-# MAGIC For Fare, the handling comparison (second image) shows the tradeoffs clearly. The skew of 4.79 drops to:
+# MAGIC For Fare, comparing the handling options shows the tradeoffs clearly. The skew of 4.79 drops to:
 # MAGIC
 # MAGIC * log transform → 0.39 (best — compresses the tail, keeps every row, log1p safely handles the 15 passengers who paid £0)
 # MAGIC * cap at 1.5×IQR → 1.08 (touches 116 rows, fairly aggressive)
@@ -189,7 +215,7 @@ plt.show()
 # MAGIC
 # MAGIC The script runs top to bottom and pulls the data itself, so you can tweak thresholds (try changing k=1.5 to 3.0 in iqr_bounds, or the percentile cap) and watch the flagged counts and skew move.
 # MAGIC
-# MAGIC Side note while you're learning: Titanic's missing values (177 missing Ages, ~77% missing Cabin) will affect your models more than its outliers will — that might be a natural next topic to practice. Want me to put together a similar hands-on walkthrough for missing-value imputation?
+# MAGIC One more thing before we move on: Titanic's missing values (177 missing Ages, ~77% missing Cabin) will affect your models more than its outliers will — which is exactly where we head next.
 
 # COMMAND ----------
 
@@ -199,10 +225,8 @@ plt.show()
 # COMMAND ----------
 
 # ---------------------------------------------------------------------------
-# 2. UNDERSTAND before you act
+# 2. UNDERSTAND before you act  (reuse the `pdf` collected above)
 # ---------------------------------------------------------------------------
-pdf = titanic_df.toPandas()
-
 print("\n=== CONTEXT CHECK: the extreme fares ===")
 print(pdf.nlargest(5, "Fare")[["Name", "Pclass", "Fare", "Survived"]].to_string(index=False))
 
@@ -220,7 +244,7 @@ print(f"\nPassengers with Fare == 0: {(pdf['Fare'] == 0).sum()}")
 # MAGIC
 # MAGIC Missing data is one of the most common challenges in real-world ML datasets. Our approach:
 # MAGIC 1. **Identify** which columns have missing values and how many. 
-# MAGIC 2. **Drop columns** with more than 60% missing data - they carry too little signal to be iseful. 
+# MAGIC 2. **Drop columns** with more than 60% missing data - they carry too little signal to be useful. 
 # MAGIC 3. **Drop rows** where more than 80% of fields are null - these rows add little to model training.   
 # MAGIC 4. **Impute** remaining missing values with appropriate defaults.
 # MAGIC
@@ -245,7 +269,7 @@ def calculate_missing(input_df, show=True):
     """
     Helper function to calculate and display missing data per column.
     """
-    missing_df_ = titanic_df.agg(
+    missing_df_ = input_df.agg(
         *[
             sum(
                 when(
@@ -254,7 +278,7 @@ def calculate_missing(input_df, show=True):
                     | lower(trim(col(c).cast("string"))).isin(["none", "null"]), 1, 
                 ).otherwise(0)
             ).alias(c)
-            for c in titanic_df.columns
+            for c in input_df.columns
         ]
     )
 
@@ -297,36 +321,48 @@ missing_df = calculate_missing(titanic_df)
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC **Drop columns wuth more than 60% missing data**
+# MAGIC **Drop columns with more than 60% missing data**
 
 # COMMAND ----------
 
-per_thresh = 0.6  # Drop if column has more than 60% missing data
+per_thresh = 0.6  # Drop a column if it is at least 60% missing
 
 N = titanic_df.count()
 to_drop_missing = [
-    x.asDict()['Column'] 
+    x.asDict()['Column']
     for x in missing_df.select("Column").where(col("Number of Missing Values") / N >= per_thresh).collect()
 ]
 
-print(f"Dropping columns {to_drop_missing} for more than {per_thresh * 100}% missing data")
-# droping cols
-# displaying dataframe
+print(f"Dropping columns {to_drop_missing} for having >= {per_thresh * 100:.0f}% missing data")
+
+# Apply the drop and confirm the resulting schema.
+titanic_df = titanic_df.drop(*to_drop_missing)
+print(f"Columns remaining ({len(titanic_df.columns)}): {titanic_df.columns}")
+display(titanic_df.limit(10))
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC **Drop rows where most fields are missing**
 # MAGIC
-# MAGIC Rows with more than 80% of their fields missing provide very little information. We use `.na.drop()` with a threshold to remove them.
+# MAGIC Rows with more than 80% of their fields missing carry almost no signal, so we drop them with `.na.drop(thresh=...)`.
+# MAGIC
+# MAGIC On Titanic this removes essentially nothing — passengers have most of their fields populated — and that's the point: the rule is a cheap, defensive guard that matters far more on wide, sparse tables. Crucially, it **keeps** the 177 rows with a missing `Age`, which we impute in the next stage rather than throw away.
 
 # COMMAND ----------
 
-titanic_pdf = titanic_df.toPandas()
+import math
 
+# "Drop rows where MORE than 80% of fields are null" == keep any row that still has
+# at least 20% of its columns populated. na.drop(thresh=k) keeps rows with >= k
+# non-null values, so we translate the 80%-null rule into a minimum non-null count.
+row_null_thresh = 0.80
 n_cols = len(titanic_df.columns)
-titanic_no_missing_df = titanic_df.na.drop(how='any', thresh=round(n_cols * .80))
+min_non_null = math.ceil(n_cols * (1 - row_null_thresh))
 
+titanic_no_missing_df = titanic_df.na.drop(thresh=min_non_null)
+
+print(f"Keeping rows with >= {min_non_null} of {n_cols} columns populated")
 print(f"Count - Before row drop: {titanic_df.count()} / After: {titanic_no_missing_df.count()}")
 
 
