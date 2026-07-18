@@ -38,8 +38,8 @@
 # MAGIC | 1 | Coerce data types | Cast columns to the right types for the features and target | ✅ Done |
 # MAGIC | 2 | Explore distribution & outliers | Profile numeric columns; tell genuine errors from real extremes | ✅ Done |
 # MAGIC | 3 | Analyze missing data | Drop columns and rows past defined thresholds | ✅ Done |
-# MAGIC | 4 | Impute safe defaults | Fill deterministic values that can't leak (done before the split) | 🚧 Next |
-# MAGIC | 5 | Transform & engineer | `Fare`→log, `FamilySize` bins, drop ID/free-text columns | ⬜ Planned |
+# MAGIC | 4 | Impute missing values | Triage what remains; route `Age`→8, `Embarked`→7 (nothing imputed eagerly) | ✅ Done |
+# MAGIC | 5 | Transform & engineer | `Fare`→log, `FamilySize` bins, drop ID/free-text columns | 🚧 Next |
 # MAGIC | 6 | Train/test split | The pivot — nothing data-derived may be fit before this point | ⬜ Planned |
 # MAGIC | 7 | Encode categoricals | `StringIndexer` → `OneHotEncoder` (ordered index for ordinals) | ⬜ Planned |
 # MAGIC | 8 | Impute & scale on train only | Median `Imputer`, `StandardScaler`, `VectorAssembler` fit on train | ⬜ Planned |
@@ -237,6 +237,16 @@ print(f"\nPassengers with Fare == 0: {(pdf['Fare'] == 0).sum()}")
 # COMMAND ----------
 
 # MAGIC %md
+# MAGIC **Stage 2 takeaways**
+# MAGIC
+# MAGIC * **Fare** → `log1p` transform (skew 4.79 → ~0.39). The one column that really benefits from handling — done in Stage 5.
+# MAGIC * **Age** → leave the outliers; they're genuinely old passengers. Fix the *missing* 177 values instead (Stage 8).
+# MAGIC * **SibSp / Parch** → don't outlier-handle counts with IQR. Consider binning: `FamilySize = SibSp + Parch + 1` → Alone / Small / Large (Stage 5).
+# MAGIC * **Model matters:** tree models (RandomForest, XGBoost) shrug off monotonic outliers, so you often skip Fare capping for them. Distance/linear models (kNN, logistic regression, SVM) care — log-transform or scale first.
+
+# COMMAND ----------
+
+# MAGIC %md
 # MAGIC ### 3. Analyze missing data
 # MAGIC
 # MAGIC Missing data is one of the most common challenges in real-world ML datasets. Our approach:
@@ -366,95 +376,132 @@ print(f"Count - Before row drop: {titanic_df.count()} / After: {titanic_no_missi
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC **Inpute Missing Data**
+# MAGIC ### 4. Impute Missing Values
 # MAGIC
-# MAGIC Steps (from DBX demo):
-# MAGIC 1. Replace boolean missing values with False
-# MAGIC 2. Replace string missing values with No
-# MAGIC 3. Handling missing values in categorical columns
+# MAGIC Imputation fills the gaps that survived Stage 3. But *when* you fill matters as much
+# MAGIC as *how*: anything computed **from the data** (a median, a most-frequent category) is
+# MAGIC a statistic that can leak test information into training if you fit it before the
+# MAGIC split. So Stage 4's real job here is **triage** — decide what to fill now, and what
+# MAGIC to route to a later, leakage-safe stage.
 # MAGIC
-# MAGIC After dropping high-missing columns and sparse rows, we fill in the remaining missing values with sensible defaults.
+# MAGIC * **Safe now (deterministic):** constant/sentinel fills that don't look at the data.
+# MAGIC * **Defer to Stage 8 (post-split):** statistic-based numeric fills (median/mean).
+# MAGIC * **Defer to Stage 7 (encoding):** categorical nulls handled as their own category.
 
 # COMMAND ----------
 
-# ---------------------------------------------------------------------------
-# Replace boolean missing values with False
-# ---------------------------------------------------------------------------
-
-from pyspark.sql.types import BooleanType
-
-bool_cols = [c.name for c in titanic_no_missing_df.schema.fields if c.dataType == BooleanType()]
-titanic_imputed_df = titanic_no_missing_df.na.fill(value=False, subset=bool_cols)
-
-# ---------------------------------------------------------------------------
-# Replace string missing values with No
-# ---------------------------------------------------------------------------
-
-# .... 
-
-
-
+# What is STILL missing after the Stage 3 drops?
+# (calculate_missing is dataset-agnostic — reuse it on the post-drop frame.)
+_ = calculate_missing(titanic_no_missing_df)
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC **Handling missing values in categorical columns**
+# MAGIC **Routing the remaining gaps**
 # MAGIC
-# MAGIC For categorical columns such as gender, Contract, and PaymentMethod, we do not impute with a fixed string value because these columns have meaningful, distinct categories.
+# MAGIC After dropping `Cabin`, only two columns still have nulls — and neither should be
+# MAGIC filled here:
 # MAGIC
-# MAGIC Instead, Spark ML’s StringIndexer handles nulls automatically when handleInvalid is set to "keep". This treats null as its own separate category during indexing — an approach that works well for tree-based models, which can effectively learn from the presence of missing data as a signal.
+# MAGIC | Column | Missing | Strategy | Handled in |
+# MAGIC |--------|--------:|----------|:----------:|
+# MAGIC | `Age` | 177 | median, fit on the **training split only** | Stage 8 |
+# MAGIC | `Embarked` | 2 | keep null as its own category (`StringIndexer(handleInvalid="keep")`) | Stage 7 |
 # MAGIC
-# MAGIC When is mode imputation an alternative?
+# MAGIC `Age` is a statistic (median) → filling it now would leak. `Embarked` is cleaner to
+# MAGIC handle as an encoder step than as an eager string fill. **So for Titanic, Stage 4
+# MAGIC imputes nothing** — it just documents the plan and passes the data through.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC #### Reference: imputation techniques (not needed for Titanic)
 # MAGIC
-# MAGIC Mode imputation (replacing nulls with the most frequent category) is appropriate when:
+# MAGIC "Impute nothing" is the right call *for this dataset* — but it helps to see the
+# MAGIC toolbox you're choosing not to use, and why each option loses here. The next cell
+# MAGIC runs each technique on a **throwaway copy** so the real pipeline stays untouched.
 # MAGIC
-# MAGIC * The model cannot handle null-derived categories.
-# MAGIC * Missing data is likely Missing At Random (MAR) and the mode is a reasonable proxy.
+# MAGIC | Technique | What it does | Why Titanic doesn't need it |
+# MAGIC |-----------|--------------|-----------------------------|
+# MAGIC | **Constant / sentinel** | Fill nulls with a fixed value (`"Unknown"`, `-1`) | Works for `Embarked`, but `StringIndexer` expresses the same idea as a real category (Stage 7) |
+# MAGIC | **Mode (most frequent)** | Fill categoricals with the top value | It's a statistic → belongs after the split; only 2 `Embarked` nulls, not worth the leakage risk |
+# MAGIC | **Median / mean** (`Imputer`) | Fill numerics with a fitted statistic | Correct for `Age` — but must be fit on train only, so it lives in Stage 8 |
+# MAGIC | **Model-based** (kNN / iterative) | Predict the missing value from other columns | Overkill for 2 columns; adds fragility and compute for no measurable gain |
 # MAGIC
-# MAGIC In this demo, we rely on StringIndexer’s built-in null handling during the encoding step.
+# MAGIC The categorical null-handling that used to be described here (treating null as its own
+# MAGIC category via `StringIndexer(handleInvalid="keep")`) is exactly the `Embarked` route —
+# MAGIC and it now lives where it belongs, in **Stage 7**.
 
 # COMMAND ----------
 
 # ---------------------------------------------------------------------------
-# 3. HANDLING STRATEGIES (pick per column + per model)
+# TECHNIQUE DEMO — runs on a THROWAWAY copy, never fed into the pipeline.
+# Shows how each fill *would* look; the real pipeline defers these (Stages 7 & 8).
 # ---------------------------------------------------------------------------
+from pyspark.sql import functions as F
+from pyspark.ml.feature import Imputer
 
-# --- 3a. Log transform: best for right-skewed positive money-like data ------
-# Compresses the long tail without throwing any row away. log1p handles the
-# Fare==0 rows safely (log1p(0)=0). This is usually the FIRST thing to try.
-df["Fare_log"] = np.log1p(df["Fare"])
+demo_df = titanic_no_missing_df  # a reference for illustration only
 
-# --- 3b. Winsorize / cap (clip) to the IQR fence ----------------------------
-# Keeps every row but pulls extreme values in to the fence. Good when you want
-# to limit leverage but not distort the tail's *existence*.
-lo, hi = iqr_bounds(df["Fare"])
-df["Fare_capped"] = df["Fare"].clip(lower=lo, upper=hi)
+# 1) Constant / sentinel — deterministic, leakage-safe, but StringIndexer does this better
+demo_const = demo_df.na.fill({"Embarked": "Unknown"})
 
-# --- 3c. Cap at a percentile (e.g. 99th) ------------------------------------
-# A gentler cap that only touches the very worst offenders (9 rows here),
-# preserving more of the real spread than the aggressive 1.5*IQR cap.
-p99 = df["Fare"].quantile(0.99)
-df["Fare_p99"] = df["Fare"].clip(upper=p99)
+# 2) Mode — the most frequent port. NOTE: this reads the data, so doing it pre-split leaks.
+mode_row = (
+    demo_df.where(F.col("Embarked").isNotNull())
+    .groupBy("Embarked").count()
+    .orderBy(F.desc("count"))
+    .first()
+)
+embarked_mode = mode_row["Embarked"] if mode_row else None
+demo_mode = demo_df.na.fill({"Embarked": embarked_mode})
 
-# COMMAND ----------
+# 3) Median via Spark ML Imputer — the CORRECT tool for Age, shown here fit on the whole
+#    frame for illustration. The real one is fit on the TRAINING split in Stage 8.
+demo_imputer = Imputer(strategy="median", inputCols=["Age"], outputCols=["Age_imputed"])
+demo_age = demo_imputer.fit(demo_df).transform(demo_df)
 
-# MAGIC %md
-# MAGIC **TAKEAWAYS**
-# MAGIC
-# MAGIC * Fare  -> log1p transform (skew 4.79 -> ~0.39). The one column that really benefits from handling.
-# MAGIC
-# MAGIC * Age   -> leave it. Only ~1.5% flagged and they're just genuinely old passengers. Fix the MISSING 177 values instead (that matters more).
-# MAGIC
-# MAGIC * SibSp/Parch -> don't "outlier-handle" counts with IQR. Consider binning (e.g. FamilySize = SibSp + Parch + 1, then Alone / Small / Large).
-# MAGIC
-# MAGIC * Model matters: tree models (RandomForest, XGBoost) are insensitive to monotonic outliers, so you often skip Fare capping for them. Distance/linear models (kNN, logistic regression, SVM) DO care — log-transform or scale first.
+print(f"Embarked mode = {embarked_mode!r}")
+print("Constant-fill nulls left in Embarked:", demo_const.where(F.col("Embarked").isNull()).count())
+print("Median-imputed nulls left in Age    :", demo_age.where(F.col("Age_imputed").isNull()).count())
+print("\nDemo frames above are discarded — the pipeline frame is untouched.")
 
 # COMMAND ----------
 
 # MAGIC %md
+# MAGIC **Stage 4 output**
 # MAGIC
+# MAGIC Nothing was imputed, so Stage 4 is a pass-through: we simply carry the post-drop
+# MAGIC frame forward under a clear name for the next stages.
+
+# COMMAND ----------
+
+# Stage 4 handoff: no eager imputation for Titanic — pass the data through unchanged.
+titanic_imputed_df = titanic_no_missing_df
+print(f"Stage 4 output rows: {titanic_imputed_df.count()}, cols: {len(titanic_imputed_df.columns)}")
 
 # COMMAND ----------
 
 # MAGIC %md
+# MAGIC ### 5. Transform & Engineer Features  🚧 *Next branch*
 # MAGIC
+# MAGIC This is where the Stage 2 outlier analysis turns into features. Planned work:
+# MAGIC
+# MAGIC * **`Fare` → `log1p`** — tame the 4.79 skew (drops to ~0.39) without dropping rows.
+# MAGIC * **`FamilySize = SibSp + Parch + 1`**, then bin into Alone / Small / Large.
+# MAGIC * **Drop ID / free-text columns** with no learnable signal (`PassengerId`, `Name`, `Ticket`).
+# MAGIC
+# MAGIC The pandas/NumPy sketch that used to live in Stage 4 has been rewritten as the Spark
+# MAGIC TODO below so it runs on the distributed frame.
+
+# COMMAND ----------
+
+# TODO (Stage 5): implement on titanic_imputed_df, in Spark (no toPandas / NumPy).
+# from pyspark.sql import functions as F
+#
+# titanic_features_df = (
+#     titanic_imputed_df
+#     .withColumn("Fare_log", F.log1p(F.col("Fare")))            # skew 4.79 -> ~0.39
+#     .withColumn("FamilySize", F.col("SibSp") + F.col("Parch") + F.lit(1))
+#     # .withColumn("FamilyBucket", F.when(F.col("FamilySize") == 1, "Alone")...)
+#     # .drop("PassengerId", "Name", "Ticket")
+# )
